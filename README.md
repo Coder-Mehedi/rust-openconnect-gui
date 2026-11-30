@@ -24,8 +24,9 @@ The [install script](install.sh):
 
 1. installs `openconnect` if it's missing (with Homebrew on macOS; pacman,
    apt, dnf or zypper on Linux),
-2. downloads the latest release and installs the app (and on Linux, adds it to
-   your app menu),
+2. downloads the latest release and installs the app: on macOS into
+   **Applications** (so it's in Launchpad and Spotlight), on Linux into your
+   app menu,
 3. asks before adding the [sudo rule](#let-the-app-start-the-vpn) that lets
    the app start the VPN without a password prompt.
 
@@ -58,18 +59,31 @@ If you'd rather run each step yourself:
 - **Prebuilt download:** get `rust-openconnect-gui-linux-amd64.tar.gz` or
   `rust-openconnect-gui-macos-arm64.tar.gz` from
   [Releases](https://github.com/Coder-Mehedi/rust-openconnect-gui/releases),
-  unpack it, and copy `rust-openconnect-gui` to `/usr/local/bin`. On Linux,
-  also copy the `.desktop` file to `/usr/share/applications/` and the `.svg`
-  to `/usr/share/icons/hicolor/scalable/apps/` so it appears in your app menu
-  (on KDE, run `kbuildsycoca6` afterwards).
+  and unpack it.
+  - **macOS:** drag **OpenConnect GUI.app** into Applications.
+  - **Linux:** copy `rust-openconnect-gui` to `/usr/local/bin`, the `.desktop`
+    file to `/usr/share/applications/` and the `.svg` to
+    `/usr/share/icons/hicolor/scalable/apps/` so it appears in your app menu
+    (on KDE, run `kbuildsycoca6` afterwards).
 - **From source** (needs [Rust](https://rustup.rs)):
 
   ```sh
   git clone https://github.com/Coder-Mehedi/rust-openconnect-gui
   cd rust-openconnect-gui
   cargo build --release
-  sudo mkdir -p /usr/local/bin
-  sudo install -m 755 target/release/rust-openconnect-gui /usr/local/bin/
+  ```
+
+  Then on **macOS**, build the app and copy it into Applications:
+
+  ```sh
+  scripts/macos-app.sh && cp -R "target/release/OpenConnect GUI.app" /Applications/
+  ```
+
+  On **Linux**, install the binary (and the `.desktop` file and icon from
+  `assets/`, as above):
+
+  ```sh
+  sudo install -Dm755 target/release/rust-openconnect-gui /usr/local/bin/rust-openconnect-gui
   ```
 
   This is also the way to install on Intel Macs and other architectures.
@@ -102,7 +116,9 @@ disconnect cleanly). Everything else still asks for your password as usual.
 
 ## Connect
 
-1. Open **OpenConnect GUI** from your app menu, or run `rust-openconnect-gui`.
+1. Open **OpenConnect GUI**: on macOS from Applications, Launchpad or
+   Spotlight; on Linux from your app menu. You can also run
+   `rust-openconnect-gui` in a terminal.
 2. Fill in **Server**, **Username** and **Password**.
 3. Tick **Save password in keyring**. You can also tick **Auto-connect at
    launch**.
@@ -165,7 +181,8 @@ The log starts fresh once it grows past 5 MiB.
 curl -fsSL https://raw.githubusercontent.com/Coder-Mehedi/rust-openconnect-gui/main/install.sh | sh -s -- --uninstall
 ```
 
-This removes the app, its menu entry and the sudo rule. If you installed it
+This removes the app (on macOS, from Applications), its menu entry and the
+sudo rule. If you installed it
 from the AUR or with `makepkg`, remove the package with `pacman -R
 rust-openconnect-gui` instead. Click **Forget password** in the app before you
 remove it if you also want the saved password deleted.

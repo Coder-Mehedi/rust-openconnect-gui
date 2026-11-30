@@ -36,8 +36,9 @@ jobs:
       - run: cargo build --release --locked
       - name: Package release tarball
         run: |
+          scripts/macos-app.sh
           tar czf rust-openconnect-gui-macos-arm64.tar.gz \
-            -C target/release rust-openconnect-gui
+            -C target/release "OpenConnect GUI.app"
       - uses: softprops/action-gh-release@v2
         with:
           files: rust-openconnect-gui-macos-arm64.tar.gz

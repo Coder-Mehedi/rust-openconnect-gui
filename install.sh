@@ -5,8 +5,9 @@
 #
 # What it does:
 #   1. installs openconnect if it is missing (Homebrew, pacman, apt, dnf or zypper)
-#   2. downloads the latest release and installs the app to /usr/local/bin
-#      (plus the app-menu entry and icon on Linux)
+#   2. downloads the latest release and installs the app: on macOS to
+#      /Applications, on Linux to /usr/local/bin with an app-menu entry; both
+#      also get the `rust-openconnect-gui` command in /usr/local/bin
 #   3. asks whether to add the sudo rule that lets the app start/stop the VPN
 #      without a password prompt
 #
@@ -21,6 +22,7 @@ BIN_DIR="/usr/local/bin"
 SUDOERS_FILE="/etc/sudoers.d/openconnect-gui"
 DESKTOP_FILE="/usr/share/applications/$APP.desktop"
 ICON_FILE="/usr/share/icons/hicolor/scalable/apps/$APP.svg"
+MAC_APP="${MAC_APP:-/Applications/OpenConnect GUI.app}"   # overridable for testing
 # Overridable for testing against a local server.
 RELEASE_BASE="${RELEASE_BASE:-https://github.com/$REPO/releases/latest/download}"
 
@@ -87,11 +89,22 @@ install_app() {
     curl -fsSL -o "$tmp/$ASSET" "$RELEASE_BASE/$ASSET" \
         || die "download failed: $RELEASE_BASE/$ASSET"
     tar xzf "$tmp/$ASSET" -C "$tmp" || die "could not unpack $ASSET"
-    [ -f "$tmp/$APP" ] || die "$ASSET does not contain $APP"
-    say "installing $BIN_DIR/$APP"
     sudo mkdir -p "$BIN_DIR"
-    sudo install -m 755 "$tmp/$APP" "$BIN_DIR/$APP"
-    if [ "$os" = Linux ]; then
+    if [ "$os" = Darwin ]; then
+        bundle="$tmp/$(basename "$MAC_APP")"
+        [ -d "$bundle" ] || die "$ASSET does not contain $(basename "$MAC_APP")"
+        say "installing $MAC_APP"
+        # /Applications is writable by admin users; only fall back to sudo if not.
+        if [ -w /Applications ]; then s=""; else s=sudo; fi
+        $s rm -rf "$MAC_APP"
+        $s cp -R "$bundle" "$MAC_APP"
+        # Keep the terminal command (`rust-openconnect-gui --check`) working.
+        sudo rm -f "$BIN_DIR/$APP"
+        sudo ln -s "$MAC_APP/Contents/MacOS/$APP" "$BIN_DIR/$APP"
+    else
+        [ -f "$tmp/$APP" ] || die "$ASSET does not contain $APP"
+        say "installing $BIN_DIR/$APP"
+        sudo install -m 755 "$tmp/$APP" "$BIN_DIR/$APP"
         sudo mkdir -p "$(dirname "$DESKTOP_FILE")" "$(dirname "$ICON_FILE")"
         sudo install -m 644 "$tmp/$APP.desktop" "$DESKTOP_FILE"
         sudo install -m 644 "$tmp/$APP.svg" "$ICON_FILE"
@@ -134,6 +147,7 @@ setup_sudoers() {
 uninstall() {
     say "removing $APP"
     sudo rm -f "$BIN_DIR/$APP" "$DESKTOP_FILE" "$ICON_FILE" "$SUDOERS_FILE"
+    if [ -d "$MAC_APP" ]; then sudo rm -rf "$MAC_APP"; fi
     say "done. Your settings and saved password are left in place; click"
     say "'Forget password' in the app first if you want the password removed."
 }
@@ -154,7 +168,11 @@ main() {
     setup_sudoers
 
     echo
-    say "installed! Open 'OpenConnect GUI' from your app menu or run: $APP"
+    if [ "$os" = Darwin ]; then
+        say "installed! Open 'OpenConnect GUI' from Applications, Launchpad or Spotlight"
+    else
+        say "installed! Open 'OpenConnect GUI' from your app menu or run: $APP"
+    fi
     say "to check everything is set up, run: $APP --check"
 }
 
