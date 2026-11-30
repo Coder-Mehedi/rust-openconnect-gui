@@ -1,141 +1,202 @@
 # rust-openconnect-gui
 
-A minimal Rust/egui GUI for `openconnect` on Linux — connect to your Cisco
-AnyConnect VPN without opening a terminal, with the password saved in your
-keyring so connecting is one click (or zero, with auto-connect).
+A small desktop app for connecting to a **Cisco AnyConnect VPN** with
+[`openconnect`](https://www.infradead.org/openconnect/) on **Linux** and
+**macOS**, without using a terminal.
 
-It is a **thin wrapper around the `openconnect` CLI**: the GUI never runs as
-root and never reimplements the protocol. It spawns
-`sudo -n /usr/bin/openconnect <server> --user=<you> --passwd-on-stdin`, feeds
-the password over stdin, tails the child's output into a log pane, and stops
-the tunnel with `sudo -n pkill -INT -x openconnect` (a clean gateway logout,
-same as Ctrl-C).
+- Type your server, username and password once.
+- Your password is saved in the system keyring (the Keychain on macOS).
+- After that, connecting is one click, or zero clicks with *Auto-connect*.
 
-```
-GUI (your user) ── spawns & monitors ──▶ sudo -n openconnect … (root)
-   password ← gnome-keyring (Secret Service)
-   output   → ~/.local/state/rust-openconnect-gui/openconnect.log
-```
+---
 
-## Features
+## Install
 
-- **Saved password** in the freedesktop Secret Service (`gnome-keyring`),
-  encrypted at rest, unlocked at login — stored via the `keyring` crate,
-  sent to openconnect over stdin, never on the command line.
-- **Certificate pinning**: on the first connection the server's certificate
-  is accepted automatically and its fingerprint pinned (trust-on-first-use,
-  like SSH); every later connection is fully unattended. If the server's
-  certificate legitimately changes, delete the `servercert` line from
-  `~/.config/rust-openconnect-gui/config.toml`.
-- **Auto-connect at launch** — zero-touch VPN on login.
-- **Survives GUI exit**: openconnect writes to a log file (not a pipe), so
-  closing the app does **not** drop the VPN; reopening the GUI re-attaches
-  to the running tunnel and shows its log.
-- **Prompt answers**: a small answer box feeds openconnect's stdin, for
-  gateways that ask a second question (2FA/OTP) after the password.
-- **Live log pane** with everything openconnect prints, plus in-app
-  diagnostics (`Preflight`) and a `--check` CLI mode.
+### Quick install (Linux and macOS)
 
-## One-time setup
-
-The GUI needs to start/stop openconnect as root without a password prompt.
-Create `/etc/sudoers.d/openconnect-gui`:
+Paste this into a terminal:
 
 ```sh
-echo "$USER ALL=(root) NOPASSWD: /usr/bin/openconnect *, /usr/bin/pkill -INT -x openconnect" \
-  | sudo install -m440 /dev/stdin /etc/sudoers.d/openconnect-gui
-sudo visudo -cf /etc/sudoers.d/openconnect-gui   # must say: parsed OK
+curl -fsSL https://raw.githubusercontent.com/Coder-Mehedi/rust-openconnect-gui/main/install.sh | sh
 ```
 
-(The app shows a **Setup** panel with the same line and a copy button —
-but only when the rule is missing; on a configured machine it stays out
-of the way. On a single-user machine this grants nothing your sudo
-password doesn't already grant; to tighten it, replace `*` with the
-exact arguments your connection uses.)
+The [install script](install.sh):
 
-Everything else works out of the box on a system with `openconnect`, `sudo`
-and a running Secret Service (`gnome-keyring-daemon --components=secrets`).
+1. installs `openconnect` if it's missing (with Homebrew on macOS; pacman,
+   apt, dnf or zypper on Linux),
+2. downloads the latest release and installs the app (and on Linux, adds it to
+   your app menu),
+3. asks before adding the [sudo rule](#let-the-app-start-the-vpn) that lets
+   the app start the VPN without a password prompt.
 
-## Run / install
+sudo asks for your password while it installs. Run the same line again to
+**update**. Then go to [Connect](#connect).
 
-```sh
-cargo run --release          # from source
-cargo run --release -- --check   # headless preflight: sudoers, keyring, profile
-```
+It works on Linux x86_64 and Apple Silicon Macs. Anywhere else, use the
+[manual install](#manual-install).
 
-Install as an Arch package (shows up in the app launcher):
+> On Linux, saving your password also needs a keyring service. GNOME and KDE
+> already have one; on a minimal desktop, install `gnome-keyring`.
 
-```sh
-makepkg -si
-```
+### Manual install
 
-### Prebuilt binary (any Linux with glibc)
+If you'd rather run each step yourself:
 
-Download `rust-openconnect-gui-linux-amd64.tar.gz` from
-[Releases](https://github.com/Coder-Mehedi/rust-openconnect-gui/releases), then:
+**1. Install openconnect.**
 
-```sh
-tar xzf rust-openconnect-gui-linux-amd64.tar.gz
-sudo install -Dm755 rust-openconnect-gui /usr/local/bin/rust-openconnect-gui
-```
-
-That gives you the `rust-openconnect-gui` command (verify with
-`rust-openconnect-gui --check`). It will **not** show up in `pacman -Q` —
-it's a plain file, not a package — and it only appears in your app launcher
-if you also install the desktop entry and icon (included in the tarball
-since v0.1.2):
-
-```sh
-sudo install -Dm644 rust-openconnect-gui.desktop /usr/share/applications/rust-openconnect-gui.desktop
-sudo install -Dm644 rust-openconnect-gui.svg /usr/share/icons/hicolor/scalable/apps/rust-openconnect-gui.svg
-```
-
-If the app doesn't show in the launcher after that: launchers list
-`.desktop` entries, not binaries, so the desktop file must be installed —
-and KDE caches the application list, so on Plasma run `kbuildsycoca6`
-afterwards (then search for “OpenConnect”). `rust-openconnect-gui
---check` reports whether the desktop entry is in a location launchers
-read.
-
-On a fresh machine you also need the pieces the GUI drives:
-`sudo pacman -S openconnect`, a running Secret Service (gnome-keyring) for
-password saving, and the one-time sudoers rule from [Setup](#one-time-setup)
-below. `rust-openconnect-gui --check` reports which of these are missing —
-including the desktop entry itself.
-
-### Arch Linux (AUR)
-
-Once published on the AUR:
-
-```sh
-yay -S rust-openconnect-gui   # or paru -S rust-openconnect-gui
-```
-
-## First connection
-
-1. Fill in Server, Username, Password; tick *Save password in keyring*
-   (and *Auto-connect at launch* if you want zero-touch starts).
-2. Click **Connect**. The server's certificate is accepted and pinned
-   automatically on this first connection; from then on connecting is a
-   single click (or zero, with auto-connect).
-
-## Files
-
-| Path | Purpose |
+| System | Command |
 | --- | --- |
-| `~/.config/rust-openconnect-gui/config.toml` | server, username, pinned fingerprint, options |
-| `~/.local/state/rust-openconnect-gui/openconnect.log` | openconnect output (rotated at 5 MiB) |
-| Secret Service entry `rust-openconnect-gui / vpn-password` | the password |
+| macOS | `brew install openconnect` (needs [Homebrew](https://brew.sh)) |
+| Arch / Manjaro | `sudo pacman -S openconnect` |
+| Debian / Ubuntu | `sudo apt install openconnect` |
+| Fedora | `sudo dnf install openconnect` |
 
-## Security notes
+**2. Install the app.** Pick one:
 
-- The password lives in your login keyring, not in a plaintext file.
-- `/usr/bin/openconnect *` in sudoers includes openconnect's `--script`
-  flag, which executes a script as root — anything running as your user
-  could therefore open a VPN silently. That is the standard trade for a
-  single-user desktop; you already have full sudo.
-- The log file contains everything openconnect prints, which never includes
-  the password (it is read from stdin).
-- Certificate trust is automatic on first contact (TOFU). The fingerprint is
-  pinned and any later mismatch fails the connection — a legitimate server
-  certificate change means removing the `servercert` line from the config.
+- **Arch (AUR):** `yay -S rust-openconnect-gui` (or `paru`)
+- **Arch (from this repo):** `makepkg -si`
+- **Prebuilt download:** get `rust-openconnect-gui-linux-amd64.tar.gz` or
+  `rust-openconnect-gui-macos-arm64.tar.gz` from
+  [Releases](https://github.com/Coder-Mehedi/rust-openconnect-gui/releases),
+  unpack it, and copy `rust-openconnect-gui` to `/usr/local/bin`. On Linux,
+  also copy the `.desktop` file to `/usr/share/applications/` and the `.svg`
+  to `/usr/share/icons/hicolor/scalable/apps/` so it appears in your app menu
+  (on KDE, run `kbuildsycoca6` afterwards).
+- **From source** (needs [Rust](https://rustup.rs)):
+
+  ```sh
+  git clone https://github.com/Coder-Mehedi/rust-openconnect-gui
+  cd rust-openconnect-gui
+  cargo build --release
+  sudo mkdir -p /usr/local/bin
+  sudo install -m 755 target/release/rust-openconnect-gui /usr/local/bin/
+  ```
+
+  This is also the way to install on Intel Macs and other architectures.
+
+**3. Add the sudo rule** from the next section.
+
+### Let the app start the VPN
+
+Starting a VPN needs administrator (root) rights. The app runs as your normal
+user, so it starts openconnect with `sudo`. The quick install does this for
+you if you answer yes. Otherwise, run this **once** so sudo lets the app do it
+without asking for your password every time:
+
+```sh
+OC=$(command -v openconnect)
+echo "$USER ALL=(root) NOPASSWD: $OC *, /usr/bin/pkill -INT -x openconnect" | sudo tee /etc/sudoers.d/openconnect-gui >/dev/null
+sudo chmod 440 /etc/sudoers.d/openconnect-gui
+sudo visudo -cf /etc/sudoers.d/openconnect-gui
+```
+
+The last command should print **`parsed OK`**. sudo asks for your password
+once here, and never again for the VPN.
+
+What this allows: your user can run exactly two commands as root without a
+password, `openconnect` (to connect) and `pkill -INT -x openconnect` (to
+disconnect cleanly). Everything else still asks for your password as usual.
+
+> Until this is done, the app shows a **Setup** card with the same command
+> and a copy button. The card disappears once the rule works.
+
+## Connect
+
+1. Open **OpenConnect GUI** from your app menu, or run `rust-openconnect-gui`.
+2. Fill in **Server**, **Username** and **Password**.
+3. Tick **Save password in keyring**. You can also tick **Auto-connect at
+   launch**.
+4. Click **Connect**.
+
+On the first connection the server's certificate is trusted automatically and
+remembered, so you won't be asked about it again. macOS may ask once whether
+the app can use your Keychain; choose **Always Allow**.
+
+If your VPN asks a second question (such as a 2FA code), type it into the
+**Answer** box that appears below the Connect button.
+
+---
+
+## Something not working?
+
+Run the built-in check:
+
+```sh
+rust-openconnect-gui --check
+```
+
+It shows ✓ or ✗ for each requirement and says what to fix. The same check is
+behind the **Preflight** button in the app.
+
+| Problem | Fix |
+| --- | --- |
+| "sudo: a password is required" | The sudo rule is missing, or `openconnect` moved. Run the quick install again, or [add the rule](#let-the-app-start-the-vpn). |
+| "required tools … missing" | Install openconnect (run the quick install again, or see [manual install](#manual-install)). |
+| Password isn't saved / keyring error | Linux: make sure `gnome-keyring` (or KWallet) is running. macOS: allow Keychain access when asked. |
+| Connection fails after the server changed its certificate | Delete the `servercert` line from the config file (see [Files](#files)). |
+| App doesn't appear in the Linux app menu | Run the quick install again (it adds the menu entry), then on KDE run `kbuildsycoca6`. |
+
+The full openconnect output is in the app's log pane and in the log file
+listed below.
+
+---
+
+## Good to know
+
+- **Closing the app doesn't disconnect the VPN.** Open the app again and it
+  reconnects to the running VPN. Click **Disconnect** to stop it.
+- **Your password is never written to a plain file** and never appears on a
+  command line. It's kept in the system keyring and passed to openconnect
+  directly.
+
+### Files
+
+| What | Linux | macOS |
+| --- | --- | --- |
+| Settings | `~/.config/rust-openconnect-gui/config.toml` | `~/Library/Application Support/rust-openconnect-gui/config.toml` |
+| Log | `~/.local/state/rust-openconnect-gui/openconnect.log` | `~/Library/Logs/rust-openconnect-gui/openconnect.log` |
+| Password | system keyring, entry `rust-openconnect-gui` | Keychain, entry `rust-openconnect-gui` |
+
+The log starts fresh once it grows past 5 MiB.
+
+### Uninstall
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Coder-Mehedi/rust-openconnect-gui/main/install.sh | sh -s -- --uninstall
+```
+
+This removes the app, its menu entry and the sudo rule. If you installed it
+from the AUR or with `makepkg`, remove the package with `pacman -R
+rust-openconnect-gui` instead. Click **Forget password** in the app before you
+remove it if you also want the saved password deleted.
+
+---
+
+## How it works (for the curious)
+
+The app is a thin wrapper around the `openconnect` command. It never runs
+as root itself and doesn't implement the VPN protocol.
+
+```
+App (your user) ── starts & watches ──▶ sudo -n openconnect … (root)
+   password ← system keyring, sent to openconnect over stdin
+   output   → log file, shown live in the app
+```
+
+- Connect: `sudo -n <path>/openconnect <server> --user=<you> --passwd-on-stdin`
+- Disconnect: `sudo -n pkill -INT -x openconnect`, the same as pressing
+  Ctrl-C, so openconnect logs out of the VPN server cleanly.
+- Server certificate: the first time, the app accepts it and saves its
+  fingerprint, the way SSH does. Later connections pass
+  `--servercert=<fingerprint>`, so a different certificate is rejected.
+
+### Security notes
+
+- The `openconnect *` part of the sudo rule allows any openconnect options,
+  including `--script`, which runs a script as root. So any program running
+  as your user could start openconnect as root. On a personal machine where
+  you already have sudo, that adds little risk. To lock it down, replace `*`
+  with the exact options your connection uses. You'll then need to update the
+  rule whenever the server, username or saved certificate changes.
+- The log contains everything openconnect prints. That never includes your
+  password, because the password goes in over stdin.

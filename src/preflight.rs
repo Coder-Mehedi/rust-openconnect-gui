@@ -1,7 +1,9 @@
 //! System checks: `rust-openconnect-gui --check` runs these headless, and the
 //! Preflight button in the GUI runs the same list.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use crate::{config, secrets, vpn};
@@ -18,6 +20,7 @@ pub fn run_checks() -> Vec<Check> {
         check_binaries(),
         check_sudoers(),
         check_keyring(),
+        #[cfg(target_os = "linux")]
         check_launcher_entry(),
         check_profile(),
         check_config_dir(),
@@ -28,7 +31,7 @@ pub fn run_checks() -> Vec<Check> {
 /// the Setup card needs to be shown at all.
 pub fn sudoers_ok() -> bool {
     Command::new(vpn::SUDO)
-        .args(["-n", vpn::OPENCONNECT, "--version"])
+        .args(["-n", vpn::openconnect(), "--version"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -38,21 +41,26 @@ pub fn sudoers_ok() -> bool {
 }
 
 fn check_binaries() -> Check {
-    let paths = [vpn::OPENCONNECT, vpn::SUDO, vpn::PGREP, vpn::PKILL];
+    let paths = [vpn::openconnect(), vpn::SUDO, vpn::PGREP, vpn::PKILL];
     let missing: Vec<&str> = paths.iter().copied().filter(|p| !Path::new(p).exists()).collect();
     if missing.is_empty() {
-        Check { name: "required tools", ok: true, detail: "openconnect, sudo, pgrep, pkill found".into() }
+        Check { name: "required tools", ok: true, detail: format!("{} + sudo, pgrep, pkill", vpn::openconnect()) }
     } else {
-        Check { name: "required tools", ok: false, detail: format!("missing: {}", missing.join(", ")) }
+        Check { name: "required tools", ok: false, detail: format!("missing: {}{}", missing.join(", "), INSTALL_HINT) }
     }
 }
+
+#[cfg(target_os = "macos")]
+const INSTALL_HINT: &str = " — install it with `brew install openconnect`";
+#[cfg(not(target_os = "macos"))]
+const INSTALL_HINT: &str = "";
 
 fn check_sudoers() -> Check {
     let mut ok = true;
     let mut detail = String::new();
 
     // `sudo -n openconnect --version` exercises the NOPASSWD rule harmlessly.
-    match Command::new(vpn::SUDO).args(["-n", vpn::OPENCONNECT, "--version"]).output() {
+    match Command::new(vpn::SUDO).args(["-n", vpn::openconnect(), "--version"]).output() {
         Ok(o) if o.status.success() => detail.push_str("openconnect can run without a password"),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
@@ -104,6 +112,7 @@ fn check_keyring() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// App launchers (KDE Kickoff, GNOME, wofi…) list .desktop entries, not
 /// binaries — a binary-only install is invisible to them.
 fn check_launcher_entry() -> Check {
@@ -120,6 +129,7 @@ fn check_launcher_entry() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn desktop_entry_path() -> Option<String> {
     const FNAME: &str = "rust-openconnect-gui.desktop";
     let mut dirs: Vec<PathBuf> = Vec::new();

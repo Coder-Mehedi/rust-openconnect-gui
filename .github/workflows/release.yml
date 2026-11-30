@@ -26,3 +26,18 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: rust-openconnect-gui-linux-amd64.tar.gz
+
+  build-macos:
+    runs-on: macos-latest   # Apple Silicon runner
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Package release tarball
+        run: |
+          tar czf rust-openconnect-gui-macos-arm64.tar.gz \
+            -C target/release rust-openconnect-gui
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: rust-openconnect-gui-macos-arm64.tar.gz

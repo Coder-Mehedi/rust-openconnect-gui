@@ -1,8 +1,9 @@
 //! Manager thread that owns the openconnect child process.
 //!
 //! Design notes:
-//! - The GUI never runs as root. It spawns `sudo -n /usr/bin/openconnect …`
-//!   and relies on a sudoers NOPASSWD rule (see Setup in the app).
+//! - The GUI never runs as root. It spawns `sudo -n <openconnect> …` (the
+//!   absolute path found by [`openconnect`]) and relies on a sudoers
+//!   NOPASSWD rule (see Setup in the app).
 //! - The password travels via stdin (`--passwd-on-stdin`), never argv.
 //! - openconnect's stdout/stderr are redirected to a log file which this
 //!   thread tails. If the GUI exits, the child keeps running (a pipe would
@@ -13,8 +14,9 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -22,7 +24,39 @@ use eframe::egui;
 
 use crate::config;
 
-pub const OPENCONNECT: &str = "/usr/bin/openconnect";
+/// Where openconnect is looked for, in order. Linux distros use /usr/bin;
+/// Homebrew uses /opt/homebrew (Apple Silicon) or /usr/local (Intel);
+/// MacPorts uses /opt/local. The first entry is reported when none exists.
+const OPENCONNECT_CANDIDATES: &[&str] = &[
+    #[cfg(target_os = "macos")]
+    "/opt/homebrew/bin/openconnect",
+    #[cfg(target_os = "macos")]
+    "/usr/local/bin/openconnect",
+    #[cfg(target_os = "macos")]
+    "/opt/local/bin/openconnect",
+    #[cfg(target_os = "macos")]
+    "/opt/local/sbin/openconnect",
+    "/usr/bin/openconnect",
+    "/usr/sbin/openconnect",
+    #[cfg(not(target_os = "macos"))]
+    "/usr/local/bin/openconnect",
+    #[cfg(not(target_os = "macos"))]
+    "/usr/local/sbin/openconnect",
+];
+
+/// Absolute path of the openconnect binary. Always absolute (never a PATH
+/// lookup) because the sudoers rule has to name the exact file.
+pub fn openconnect() -> &'static str {
+    static PATH: OnceLock<&'static str> = OnceLock::new();
+    PATH.get_or_init(|| {
+        OPENCONNECT_CANDIDATES
+            .iter()
+            .copied()
+            .find(|p| Path::new(p).is_file())
+            .unwrap_or(OPENCONNECT_CANDIDATES[0])
+    })
+}
+
 pub const SUDO: &str = "/usr/bin/sudo";
 pub const PGREP: &str = "/usr/bin/pgrep";
 pub const PKILL: &str = "/usr/bin/pkill";
@@ -183,7 +217,7 @@ impl Manager {
 
         let mut cmd = Command::new(SUDO);
         cmd.arg("-n")
-            .arg(OPENCONNECT)
+            .arg(openconnect())
             .arg(p.server.trim())
             .arg(format!("--user={}", p.username.trim()))
             .arg("--passwd-on-stdin")

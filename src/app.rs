@@ -385,11 +385,17 @@ impl App {
 
     fn setup_card(&mut self, ui: &mut egui::Ui) {
         let user = std::env::var("USER").unwrap_or_else(|_| "your-username".into());
-        let sudoers_line = format!(
-            "{user} ALL=(root) NOPASSWD: /usr/bin/openconnect *, /usr/bin/pkill -INT -x openconnect"
-        );
+        let oc = vpn::openconnect();
+        let sudoers_line = format!("{user} ALL=(root) NOPASSWD: {oc} *, {} -INT -x openconnect", vpn::PKILL);
+        // `tee` rather than `install /dev/stdin`: BSD install (macOS) rejects stdin.
+        const F: &str = "/etc/sudoers.d/openconnect-gui";
         let setup_cmd = format!(
-            "echo '{sudoers_line}' | sudo install -m440 /dev/stdin /etc/sudoers.d/openconnect-gui && sudo visudo -cf /etc/sudoers.d/openconnect-gui"
+            "echo '{sudoers_line}' | sudo tee {F} >/dev/null && sudo chmod 440 {F} && sudo visudo -cf {F}"
+        );
+        let scope_note = format!(
+            "{oc} * allows any openconnect command to run as root — \
+             the same power your sudo password already grants on this single-user machine. \
+             To tighten it, list the exact arguments your connection uses instead of *."
         );
         card(ui, |ui| {
             egui::CollapsingHeader::new(
@@ -417,11 +423,7 @@ impl App {
                     }
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(
-                            "/usr/bin/openconnect * allows any openconnect command to run as root — \
-                             the same power your sudo password already grants on this single-user machine. \
-                             To tighten it, list the exact arguments your connection uses instead of *.",
-                        )
+                        RichText::new(&scope_note)
                         .small()
                         .color(theme::OVERLAY1),
                     );

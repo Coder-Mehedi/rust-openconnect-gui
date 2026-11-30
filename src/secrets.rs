@@ -1,4 +1,5 @@
-//! Password storage via the freedesktop Secret Service (gnome-keyring).
+//! Password storage in the OS keyring: the freedesktop Secret Service
+//! (gnome-keyring / KWallet) on Linux, the login Keychain on macOS.
 
 use keyring::v1::{Entry, Error};
 
@@ -32,7 +33,7 @@ pub fn forget() -> Result<(), String> {
     }
 }
 
-/// Used by preflight: proves the Secret Service is reachable without changing anything.
+/// Used by preflight: proves the keyring is reachable without changing anything.
 pub fn probe() -> Result<String, String> {
     let entry = entry()?;
     match entry.get_password() {

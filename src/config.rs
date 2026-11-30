@@ -32,8 +32,12 @@ pub fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join(APP_NAME).join("config.toml"))
 }
 
-/// Directory for runtime state (the openconnect log), e.g. `~/.local/state`.
+/// Directory for runtime state (the openconnect log): `~/.local/state/…` on
+/// Linux, `~/Library/Logs/…` on macOS (which has no XDG state dir).
 pub fn app_state_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return dirs::home_dir().map(|h| h.join("Library/Logs").join(APP_NAME));
+    #[cfg(not(target_os = "macos"))]
     dirs::state_dir().map(|d| d.join(APP_NAME))
 }
 
