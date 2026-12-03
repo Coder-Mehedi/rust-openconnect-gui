@@ -1,6 +1,6 @@
 # Maintainer: Mehedi Hasan <mehedi5051@gmail.com>
 pkgname=rust-openconnect-gui
-pkgver=0.1.6
+pkgver=0.1.7
 pkgrel=1
 pkgdesc="Minimal Rust/egui GUI for openconnect VPN: keyring password storage, unattended connects"
 arch=('x86_64')
@@ -10,7 +10,7 @@ depends=('openconnect' 'sudo' 'procps-ng' 'gcc-libs' 'libxkbcommon' 'wayland' 'v
 makedepends=('cargo')
 options=('!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('f30d338914b2fe616af46f7b183260292cb9cf7cd3b609314d248efa9c2e4092')
+sha256sums=('9ab12ecd8f3932a8b2f7890f9567fc6c06f2c5592e069d8039b7c91ab06d4395')
 
 prepare() {
     cd "$pkgname-$pkgver"

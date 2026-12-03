@@ -1,6 +1,6 @@
 pkgbase = rust-openconnect-gui
 	pkgdesc = Minimal Rust/egui GUI for openconnect VPN: keyring password storage, unattended connects
-	pkgver = 0.1.6
+	pkgver = 0.1.7
 	pkgrel = 1
 	url = https://github.com/Coder-Mehedi/rust-openconnect-gui
 	arch = x86_64
@@ -15,7 +15,7 @@ pkgbase = rust-openconnect-gui
 	depends = vulkan-icd-loader
 	depends = hicolor-icon-theme
 	options = !debug
-	source = rust-openconnect-gui-0.1.6.tar.gz::https://github.com/Coder-Mehedi/rust-openconnect-gui/archive/refs/tags/v0.1.6.tar.gz
-	sha256sums = f30d338914b2fe616af46f7b183260292cb9cf7cd3b609314d248efa9c2e4092
+	source = rust-openconnect-gui-0.1.7.tar.gz::https://github.com/Coder-Mehedi/rust-openconnect-gui/archive/refs/tags/v0.1.7.tar.gz
+	sha256sums = 9ab12ecd8f3932a8b2f7890f9567fc6c06f2c5592e069d8039b7c91ab06d4395
 
 pkgname = rust-openconnect-gui
