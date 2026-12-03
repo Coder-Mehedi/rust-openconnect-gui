@@ -6,7 +6,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use crate::{config, secrets, vpn};
+use crate::{config, secrets, split, vpn};
 
 #[derive(Debug, Clone)]
 pub struct Check {
@@ -23,6 +23,7 @@ pub fn run_checks() -> Vec<Check> {
         #[cfg(target_os = "linux")]
         check_launcher_entry(),
         check_profile(),
+        check_split_tunnel(),
         check_config_dir(),
     ]
 }
@@ -106,7 +107,7 @@ fn check_sudoers() -> Check {
 }
 
 fn check_keyring() -> Check {
-    match secrets::probe() {
+    match secrets::probe(&config::load().active) {
         Ok(detail) => Check { name: "password keyring", ok: true, detail },
         Err(e) => Check { name: "password keyring", ok: false, detail: e },
     }
@@ -162,10 +163,54 @@ fn desktop_entry_path() -> Option<String> {
 
 fn check_profile() -> Check {
     let cfg = config::load();
-    if !cfg.server.trim().is_empty() && !cfg.username.trim().is_empty() {
-        Check { name: "profile configured", ok: true, detail: format!("{} as {}", cfg.server, cfg.username) }
+    let p = cfg.active();
+    let others = cfg.profiles.len() - 1;
+    let suffix = if others > 0 { format!(" (+{others} other profile(s))") } else { String::new() };
+    if p.is_ready() {
+        Check {
+            name: "profile configured",
+            ok: true,
+            detail: format!("{}: {} as {}{suffix}", p.label(), p.server, p.username),
+        }
     } else {
-        Check { name: "profile configured", ok: false, detail: "server and/or username not set in the app yet".into() }
+        Check {
+            name: "profile configured",
+            ok: false,
+            detail: format!("{}: server and/or username not set yet{suffix}", p.label()),
+        }
+    }
+}
+
+/// Split tunneling hands routing to vpnc-script with overridden variables;
+/// without the script openconnect can't apply the routes at all.
+fn check_split_tunnel() -> Check {
+    let cfg = config::load();
+    let p = cfg.active();
+    let script = split::vpnc_script();
+    match (p.split_tunnel, script) {
+        (false, Some(s)) => Check { name: "split tunnel", ok: true, detail: format!("off — all traffic uses the VPN ({s} found)") },
+        (false, None) => Check { name: "split tunnel", ok: true, detail: "off — all traffic uses the VPN".into() },
+        (true, None) => Check {
+            name: "split tunnel",
+            ok: false,
+            detail: "on, but vpnc-script was not found — install vpnc-script (Arch: vpnc)".into(),
+        },
+        (true, Some(s)) => {
+            let bad: Vec<String> = p
+                .split_routes
+                .iter()
+                .filter(|e| !e.trim().is_empty())
+                .filter_map(|e| split::parse_entry(e).err())
+                .collect();
+            let n = p.split_routes.iter().filter(|e| !e.trim().is_empty()).count();
+            if n == 0 {
+                Check { name: "split tunnel", ok: false, detail: "on, but the route list is empty".into() }
+            } else if !bad.is_empty() {
+                Check { name: "split tunnel", ok: false, detail: format!("invalid entries: {}", bad.join("; ")) }
+            } else {
+                Check { name: "split tunnel", ok: true, detail: format!("on — {n} {} via {s}", if n == 1 { "entry" } else { "entries" }) }
+            }
+        }
     }
 }
 

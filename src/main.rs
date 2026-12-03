@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod preflight;
 mod secrets;
+mod split;
 mod theme;
 mod vpn;
 

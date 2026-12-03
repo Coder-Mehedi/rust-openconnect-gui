@@ -131,6 +131,27 @@ the app can use your Keychain; choose **Always Allow**.
 If your VPN asks a second question (such as a 2FA code), type it into the
 **Answer** box that appears below the Connect button.
 
+### Several VPNs (profiles)
+
+Use **+ New** next to the profile picker to add another VPN. Each profile has
+its own server, username, saved password, pinned certificate and split-tunnel
+settings. Pick a profile, then click **Connect**. You can't edit or switch
+profiles while connected.
+
+### Split tunnel (only some traffic through the VPN)
+
+Tick **Split tunnel** in a profile and list what should use the VPN: IP
+addresses, networks (`10.0.0.0/8`), hostnames or URLs. The list starts with
+`https://gitlab.vivasoftltd.io`. All other traffic, including DNS, uses your
+normal connection.
+
+- Hostnames are looked up when you click Connect. If a host's address changes,
+  reconnect.
+- The list replaces the routes your VPN server sends. Anything you need must be
+  on it.
+- This needs `vpnc-script`. Arch: `vpnc`. Debian/Ubuntu: `vpnc-scripts`.
+  Homebrew: installed with openconnect.
+
 ---
 
 ## Something not working?

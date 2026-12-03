@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit};
 
-use crate::{config, preflight, secrets, theme, vpn};
+use crate::{config, preflight, secrets, split, theme, vpn};
 use vpn::{Cmd, Event, Status};
 
 const MAX_LOG_LINES: usize = 4000;
@@ -25,6 +25,11 @@ pub struct App {
     checks: Option<Vec<preflight::Check>>,
     /// The sudoers Setup card is hidden unless the NOPASSWD rule is missing.
     needs_setup: bool,
+    /// Profile whose connection we started (pinned certs go to it even if
+    /// the selection changes later).
+    connecting_id: Option<String>,
+    /// Text box for adding a split-tunnel entry.
+    new_route: String,
 }
 
 impl App {
@@ -32,22 +37,14 @@ impl App {
         theme::apply(&cc.egui_ctx);
 
         let cfg = config::load();
-        let (password, has_saved_password) = match secrets::load() {
-            Ok(Some(p)) => (p, true),
-            Ok(None) => (String::new(), false),
-            Err(e) => {
-                eprintln!("keyring: {e}");
-                (String::new(), false)
-            }
-        };
 
         let (ev_tx, events) = std::sync::mpsc::channel();
         let cmd_tx = vpn::spawn(cc.egui_ctx.clone(), ev_tx);
 
         let mut app = Self {
             cfg,
-            password,
-            has_saved_password,
+            password: String::new(),
+            has_saved_password: false,
             status: Status::Disconnected,
             connected_at: None,
             log: Vec::new(),
@@ -56,19 +53,78 @@ impl App {
             events,
             checks: None,
             needs_setup: !preflight::sudoers_ok(),
+            connecting_id: None,
+            new_route: String::new(),
         };
+        app.load_password();
 
         // Zero-touch launch when everything needed is already saved.
-        if app.cfg.auto_connect && app.cfg.save_password && !app.cfg.server.trim().is_empty() {
+        if app.cfg.auto_connect && app.cfg.active().save_password && app.cfg.active().is_ready() {
             app.connect();
         }
         app
     }
 
+    /// Load the active profile's saved password into the form.
+    fn load_password(&mut self) {
+        self.password.clear();
+        self.has_saved_password = false;
+        match secrets::load(&self.cfg.active) {
+            Ok(Some(p)) => {
+                self.password = p;
+                self.has_saved_password = true;
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("keyring: {e}"),
+        }
+    }
+
+    fn select_profile(&mut self, id: String) {
+        if id == self.cfg.active {
+            return;
+        }
+        self.cfg.active = id;
+        self.new_route.clear();
+        self.load_password();
+        if let Err(e) = config::save(&self.cfg) {
+            self.push_note(&format!("could not save settings: {e}"));
+        }
+    }
+
+    fn add_profile(&mut self) {
+        let mut n = self.cfg.profiles.len() + 1;
+        while self.cfg.profiles.iter().any(|p| p.name == format!("Profile {n}")) {
+            n += 1;
+        }
+        let p = config::Profile::new(&format!("Profile {n}"));
+        let id = p.id.clone();
+        self.cfg.profiles.push(p);
+        self.select_profile(id);
+    }
+
+    fn delete_active_profile(&mut self) {
+        if self.cfg.profiles.len() < 2 {
+            return;
+        }
+        let id = self.cfg.active.clone();
+        if let Err(e) = secrets::forget(&id) {
+            self.push_note(&format!("could not remove saved password: {e}"));
+        }
+        let label = self.cfg.active().label();
+        let idx = self.cfg.active_index();
+        self.cfg.profiles.remove(idx);
+        let next = self.cfg.profiles[idx.min(self.cfg.profiles.len() - 1)].id.clone();
+        // Force the switch even though `active` still names the deleted id.
+        self.cfg.active = String::new();
+        self.select_profile(next);
+        self.push_note(&format!("profile \"{label}\" deleted"));
+    }
+
     fn connect(&mut self) {
+        let profile = self.cfg.active().clone();
         let mut password = self.password.clone();
         if password.is_empty() {
-            match secrets::load() {
+            match secrets::load(&profile.id) {
                 Ok(Some(p)) => password = p,
                 Ok(None) => {
                     self.push_note("no password available — type one first");
@@ -80,8 +136,8 @@ impl App {
                 }
             }
         }
-        if self.cfg.save_password && !self.password.is_empty() {
-            match secrets::store(&self.password) {
+        if profile.save_password && !self.password.is_empty() {
+            match secrets::store(&profile.id, &self.password) {
                 Ok(()) => {
                     self.has_saved_password = true;
                     self.push_note("password saved to keyring");
@@ -93,22 +149,24 @@ impl App {
             self.push_note(&format!("could not save settings: {e}"));
         }
         let params = vpn::ConnectParams {
-            server: self.cfg.server.clone(),
-            username: self.cfg.username.clone(),
-            servercert: self.cfg.servercert.clone(),
+            server: profile.server.clone(),
+            username: profile.username.clone(),
+            servercert: profile.servercert.clone(),
             password: Some(password),
+            split_routes: profile.split_tunnel.then(|| profile.split_routes.clone()),
         };
+        self.connecting_id = Some(profile.id.clone());
         let _ = self.cmd_tx.send(Cmd::Connect(params));
     }
 
     fn forget(&mut self) {
-        if let Err(e) = secrets::forget() {
+        if let Err(e) = secrets::forget(&self.cfg.active) {
             self.push_note(&format!("could not remove saved password: {e}"));
             return;
         }
         self.has_saved_password = false;
         self.password.clear();
-        self.cfg.save_password = false;
+        self.cfg.active_mut().save_password = false;
         let _ = config::save(&self.cfg);
         self.push_note("saved password removed");
     }
@@ -156,8 +214,15 @@ impl eframe::App for App {
                     self.truncate_log();
                 }
                 Event::CertPinned(fp) => {
-                    if self.cfg.servercert != fp {
-                        self.cfg.servercert = fp;
+                    let id = self.connecting_id.clone().unwrap_or_else(|| self.cfg.active.clone());
+                    let changed = match self.cfg.profile_mut(&id) {
+                        Some(p) if p.servercert != fp => {
+                            p.servercert = fp;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if changed {
                         match config::save(&self.cfg) {
                             Ok(()) => self.push_note("server certificate pinned — future connections won't ask"),
                             Err(e) => self.push_note(&format!("could not save pinned certificate: {e}")),
@@ -183,7 +248,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let running = matches!(self.status, Status::Connecting | Status::Connected | Status::Disconnecting);
-        let profile_ready = !self.cfg.server.trim().is_empty() && !self.cfg.username.trim().is_empty();
+        let profile_ready = self.cfg.active().is_ready();
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -204,7 +269,7 @@ impl eframe::App for App {
                         self.status_card(ui, running);
                         ui.add_space(12.0);
 
-                        self.profile_card(ui, profile_ready);
+                        self.profile_card(ui, profile_ready, running);
                         ui.add_space(12.0);
 
                         if let Some(checks) = self.checks.clone() {
@@ -261,15 +326,18 @@ impl App {
                 }
             });
 
-            if !self.cfg.server.trim().is_empty() {
-                ui.horizontal(|ui| {
-                    ui.add_sized([52.0, 16.0], egui::Label::new(RichText::new("Server").small().color(theme::OVERLAY1)));
-                    ui.label(RichText::new(self.cfg.server.trim()).small().color(theme::SUBTEXT1));
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized([52.0, 16.0], egui::Label::new(RichText::new("User").small().color(theme::OVERLAY1)));
-                    ui.label(RichText::new(self.cfg.username.trim()).small().color(theme::SUBTEXT1));
-                });
+            let p = self.cfg.active();
+            if !p.server.trim().is_empty() {
+                let routes = if p.split_tunnel {
+                    let n = p.split_routes.iter().filter(|e| !e.trim().is_empty()).count();
+                    format!("split tunnel — {n} {} via VPN", if n == 1 { "entry" } else { "entries" })
+                } else {
+                    "all traffic via VPN".into()
+                };
+                info_row(ui, "Profile", &p.label());
+                info_row(ui, "Server", p.server.trim());
+                info_row(ui, "User", p.username.trim());
+                info_row(ui, "Routes", &routes);
             } else {
                 ui.label(RichText::new("Fill in your profile below to get started").small().color(theme::SUBTEXT0));
             }
@@ -326,34 +394,148 @@ impl App {
         });
     }
 
-    fn profile_card(&mut self, ui: &mut egui::Ui, profile_ready: bool) {
+    fn profile_card(&mut self, ui: &mut egui::Ui, profile_ready: bool, running: bool) {
         let incomplete = !profile_ready || !self.has_saved_password;
         card(ui, |ui| {
+            let p = self.cfg.active();
             let hint = if profile_ready {
-                format!("{} · {}", self.cfg.server.trim(), self.cfg.username.trim())
+                format!("{} · {} · {}", p.label(), p.server.trim(), p.username.trim())
             } else {
-                "not configured yet".into()
+                format!("{} · not configured yet", p.label())
             };
             egui::CollapsingHeader::new(
                 RichText::new(format!("Profile   {hint}")).strong().color(theme::SUBTEXT1).small(),
             )
+            // Fixed id: the title text changes, and egui derives ids from it.
+            .id_salt("profile-card")
             .default_open(incomplete)
                 .show(ui, |ui| {
                     ui.add_space(6.0);
-                    field(ui, "Server", &mut self.cfg.server, false, "VPN gateway (IP or hostname)");
-                    field(ui, "Username", &mut self.cfg.username, false, "");
-                    let pw_hint = if self.has_saved_password {
-                        "saved in keyring — type to replace"
-                    } else {
-                        "password"
-                    };
-                    field(ui, "Password", &mut self.password, true, pw_hint);
+                    self.profile_picker(ui, running);
+                    ui.add_space(6.0);
 
-                    ui.add_space(4.0);
-                    checkbox(ui, &mut self.cfg.save_password, "Save password in keyring");
-                    checkbox(ui, &mut self.cfg.auto_connect, "Connect automatically at launch");
+                    // Editing the profile in use would desync the status shown.
+                    ui.add_enabled_ui(!running, |ui| {
+                        field(ui, "Name", &mut self.cfg.active_mut().name, false, "e.g. Office");
+                        field(ui, "Server", &mut self.cfg.active_mut().server, false, "VPN gateway (IP or hostname)");
+                        field(ui, "Username", &mut self.cfg.active_mut().username, false, "");
+                        let pw_hint = if self.has_saved_password {
+                            "saved in keyring — type to replace"
+                        } else {
+                            "password"
+                        };
+                        field(ui, "Password", &mut self.password, true, pw_hint);
+
+                        ui.add_space(4.0);
+                        checkbox(ui, &mut self.cfg.active_mut().save_password, "Save password in keyring");
+                        checkbox(ui, &mut self.cfg.auto_connect, "Connect this profile automatically at launch");
+
+                        ui.add_space(8.0);
+                        self.split_tunnel_section(ui);
+                    });
+                    if running {
+                        ui.label(
+                            RichText::new("Disconnect to edit or switch profiles")
+                                .small()
+                                .italics()
+                                .color(theme::OVERLAY1),
+                        );
+                    }
                 });
         });
+    }
+
+    fn profile_picker(&mut self, ui: &mut egui::Ui, running: bool) {
+        let mut selected: Option<String> = None;
+        let mut add = false;
+        let mut delete = false;
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized([78.0, 19.0], egui::Label::new(RichText::new("Profile").small().color(theme::OVERLAY1)));
+                egui::ComboBox::from_id_salt("profile-picker")
+                    .selected_text(self.cfg.active().label())
+                    .width(ui.available_width() - 150.0)
+                    .show_ui(ui, |ui| {
+                        for p in &self.cfg.profiles {
+                            if ui.selectable_label(p.id == self.cfg.active, p.label()).clicked() {
+                                selected = Some(p.id.clone());
+                            }
+                        }
+                    });
+                add = small_button(ui, "+ New");
+                if self.cfg.profiles.len() > 1 {
+                    delete = small_button(ui, "Delete");
+                }
+            });
+        });
+        if let Some(id) = selected {
+            self.select_profile(id);
+        }
+        if add {
+            self.add_profile();
+        }
+        if delete {
+            self.delete_active_profile();
+        }
+    }
+
+    fn split_tunnel_section(&mut self, ui: &mut egui::Ui) {
+        let p = self.cfg.active_mut();
+        checkbox(ui, &mut p.split_tunnel, "Split tunnel — only the hosts below use the VPN");
+        if !p.split_tunnel {
+            ui.label(
+                RichText::new("Off: all traffic goes through the VPN.")
+                    .small()
+                    .color(theme::OVERLAY1),
+            );
+            return;
+        }
+        ui.label(
+            RichText::new(
+                "IPs, networks (10.0.0.0/8), hostnames or URLs. Hostnames are resolved when you \
+                 connect; your DNS is left unchanged.",
+            )
+            .small()
+            .color(theme::OVERLAY1),
+        );
+        ui.add_space(4.0);
+
+        let mut remove: Option<usize> = None;
+        for (i, entry) in p.split_routes.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let valid = entry.trim().is_empty() || split::parse_entry(entry).is_ok();
+                let mut te = TextEdit::singleline(entry).desired_width(ui.available_width() - 40.0);
+                if !valid {
+                    te = te.text_color(theme::RED);
+                }
+                ui.add(te);
+                if small_button(ui, "✕") {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            p.split_routes.remove(i);
+        }
+
+        ui.horizontal(|ui| {
+            let te = TextEdit::singleline(&mut self.new_route)
+                .hint_text("add host or network")
+                .desired_width(ui.available_width() - 56.0);
+            let resp = ui.add(te);
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (enter || small_button(ui, "Add")) && !self.new_route.trim().is_empty() {
+                let entry = self.new_route.trim().to_string();
+                let p = self.cfg.active_mut();
+                if !p.split_routes.contains(&entry) {
+                    p.split_routes.push(entry);
+                }
+                self.new_route.clear();
+            }
+        });
+        if self.cfg.active().split_routes.is_empty() {
+            ui.label(RichText::new("The list is empty — nothing would be routed.").small().color(theme::PEACH));
+        }
     }
 
     fn diagnostics_card(&mut self, ui: &mut egui::Ui, checks: &[preflight::Check]) {
@@ -365,6 +547,8 @@ impl App {
         };
         card(ui, |ui| {
             egui::CollapsingHeader::new(RichText::new(title).strong().color(color).small())
+                // Fixed id: the title text changes, and egui derives ids from it.
+                .id_salt("diagnostics-card")
                 .default_open(true)
                 .show(ui, |ui| {
                     ui.add_space(6.0);
@@ -401,6 +585,8 @@ impl App {
             egui::CollapsingHeader::new(
                 RichText::new("Setup · passwordless sudo   one-time").strong().color(theme::SUBTEXT1).small(),
             )
+            // Fixed id: the title text changes, and egui derives ids from it.
+            .id_salt("setup-card")
             .default_open(true)
                 .show(ui, |ui| {
                     ui.add_space(6.0);
@@ -530,6 +716,13 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, secret: bool, hint:
             te = te.hint_text(hint);
         }
         ui.add(te);
+    });
+}
+
+fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.add_sized([52.0, 16.0], egui::Label::new(RichText::new(label).small().color(theme::OVERLAY1)));
+        ui.label(RichText::new(value).small().color(theme::SUBTEXT1));
     });
 }
 

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::config;
+use crate::{config, split};
 
 /// Where openconnect is looked for, in order. Linux distros use /usr/bin;
 /// Homebrew uses /opt/homebrew (Apple Silicon) or /usr/local (Intel);
@@ -77,6 +77,8 @@ pub struct ConnectParams {
     pub username: String,
     pub servercert: String,
     pub password: Option<String>,
+    /// Split tunnel: route only these entries through the VPN.
+    pub split_routes: Option<Vec<String>>,
 }
 
 pub enum Cmd {
@@ -193,6 +195,36 @@ impl Manager {
         }
         self.cert_answered = false;
 
+        // Split tunnel: resolve the list now, with the normal DNS, before the
+        // VPN exists; refuse to connect rather than silently route nothing.
+        let script = match p.split_routes.as_deref() {
+            None => None,
+            Some(entries) => {
+                let Some(vpnc) = split::vpnc_script() else {
+                    self.emit(Event::Note(
+                        "split tunnel: vpnc-script not found — install vpnc-script (or vpnc) or turn split tunneling off"
+                            .into(),
+                    ));
+                    return;
+                };
+                let (nets, notes) = split::resolve(entries);
+                for n in notes {
+                    self.emit(Event::Note(n));
+                }
+                if nets.is_empty() {
+                    self.emit(Event::Note(
+                        "split tunnel: nothing to route — add a host or network, or turn split tunneling off".into(),
+                    ));
+                    return;
+                }
+                self.emit(Event::Note(format!(
+                    "split tunnel: {} route(s) through the VPN, everything else direct",
+                    nets.len()
+                )));
+                Some(split::script_command(vpnc, &nets))
+            }
+        };
+
         // Rotate an oversized log, then remember where this session starts.
         if fs::metadata(&self.log_path).map(|m| m.len() > LOG_ROTATE_BYTES).unwrap_or(false) {
             let _ = fs::remove_file(&self.log_path);
@@ -226,6 +258,9 @@ impl Manager {
             .stderr(Stdio::from(log_err));
         if !p.servercert.trim().is_empty() {
             cmd.arg(format!("--servercert={}", p.servercert.trim()));
+        }
+        if let Some(script) = script {
+            cmd.arg(format!("--script={script}"));
         }
 
         self.tail = None;

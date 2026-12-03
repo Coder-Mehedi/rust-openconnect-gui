@@ -4,27 +4,147 @@ use std::path::PathBuf;
 
 pub const APP_NAME: &str = "rust-openconnect-gui";
 
+/// Id of the profile migrated from the old single-profile config. Its
+/// password lives under the original keyring entry (see `secrets`).
+pub const LEGACY_PROFILE_ID: &str = "default";
+
+/// What a fresh profile routes through the VPN when split tunneling is on.
+pub fn default_split_routes() -> Vec<String> {
+    vec!["https://gitlab.vivasoftltd.io".into()]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Config {
+pub struct Profile {
+    /// Stable key for the keyring entry; never shown or edited.
+    pub id: String,
+    pub name: String,
     pub server: String,
     pub username: String,
+    #[serde(default)]
     pub save_password: bool,
-    pub auto_connect: bool,
     /// Pinned server certificate fingerprint, passed to openconnect as
     /// `--servercert=...` so connections don't need interactive confirmation.
     #[serde(default)]
     pub servercert: String,
+    /// Route only `split_routes` through the VPN; everything else stays on
+    /// the normal connection and DNS is left untouched.
+    #[serde(default)]
+    pub split_tunnel: bool,
+    /// IPs, CIDR networks, hostnames or URLs (hostnames are resolved at connect).
+    #[serde(default = "default_split_routes")]
+    pub split_routes: Vec<String>,
+}
+
+impl Profile {
+    pub fn new(name: &str) -> Self {
+        let id = format!(
+            "p{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        Self {
+            id,
+            name: name.into(),
+            server: String::new(),
+            username: String::new(),
+            save_password: false,
+            servercert: String::new(),
+            split_tunnel: false,
+            split_routes: default_split_routes(),
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        !self.server.trim().is_empty() && !self.username.trim().is_empty()
+    }
+
+    /// Name for lists and headers, never empty.
+    pub fn label(&self) -> String {
+        if !self.name.trim().is_empty() {
+            self.name.trim().to_string()
+        } else if !self.server.trim().is_empty() {
+            self.server.trim().to_string()
+        } else {
+            "Unnamed profile".into()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// Id of the selected profile.
+    #[serde(default)]
+    pub active: String,
+    /// Connect the active profile at launch.
+    #[serde(default)]
+    pub auto_connect: bool,
+
+    // Pre-profile (≤ 0.1.6) layout: read once for migration, never written.
+    #[serde(default, skip_serializing)]
+    server: String,
+    #[serde(default, skip_serializing)]
+    username: String,
+    #[serde(default, skip_serializing)]
+    save_password: bool,
+    #[serde(default, skip_serializing)]
+    servercert: String,
+
+    // Last: TOML needs plain values before arrays of tables.
+    #[serde(default)]
+    pub profiles: Vec<Profile>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self {
+        let mut cfg = Self {
+            active: String::new(),
+            auto_connect: false,
             server: String::new(),
             username: String::new(),
             save_password: false,
-            auto_connect: false,
             servercert: String::new(),
+            profiles: Vec::new(),
+        };
+        cfg.normalize();
+        cfg
+    }
+}
+
+impl Config {
+    /// Migrate the old flat layout and guarantee at least one profile with a
+    /// valid `active` id.
+    fn normalize(&mut self) {
+        if self.profiles.is_empty() {
+            let mut p = Profile::new("Default");
+            p.id = LEGACY_PROFILE_ID.into();
+            p.server = std::mem::take(&mut self.server);
+            p.username = std::mem::take(&mut self.username);
+            p.save_password = self.save_password;
+            p.servercert = std::mem::take(&mut self.servercert);
+            self.profiles.push(p);
         }
+        if !self.profiles.iter().any(|p| p.id == self.active) {
+            self.active = self.profiles[0].id.clone();
+        }
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.profiles.iter().position(|p| p.id == self.active).unwrap_or(0)
+    }
+
+    pub fn active(&self) -> &Profile {
+        &self.profiles[self.active_index()]
+    }
+
+    pub fn active_mut(&mut self) -> &mut Profile {
+        let i = self.active_index();
+        &mut self.profiles[i]
+    }
+
+    pub fn profile_mut(&mut self, id: &str) -> Option<&mut Profile> {
+        self.profiles.iter_mut().find(|p| p.id == id)
     }
 }
 
@@ -45,9 +165,15 @@ pub fn log_path() -> Option<PathBuf> {
     app_state_dir().map(|d| d.join("openconnect.log"))
 }
 
+fn parse(text: &str) -> Config {
+    let mut cfg: Config = toml::from_str(text).unwrap_or_default();
+    cfg.normalize();
+    cfg
+}
+
 pub fn load() -> Config {
     match config_path().and_then(|p| fs::read_to_string(p).ok()) {
-        Some(text) => toml::from_str(&text).unwrap_or_default(),
+        Some(text) => parse(&text),
         None => Config::default(),
     }
 }
@@ -66,24 +192,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_roundtrip() {
-        let cfg = Config {
-            server: "198.51.100.1".into(),
-            username: "alice".into(),
-            save_password: true,
-            auto_connect: true,
-            servercert: "9f86d081884c7d65".into(),
-        };
-        let text = toml::to_string(&cfg).unwrap();
-        let back: Config = toml::from_str(&text).unwrap();
-        assert_eq!(back.server, cfg.server);
-        assert_eq!(back.servercert, cfg.servercert);
-        assert!(back.save_password);
+    fn migrates_legacy_config() {
+        let cfg = parse(
+            "server = \"198.51.100.1\"\nusername = \"alice\"\nsave_password = true\n\
+             auto_connect = true\nservercert = \"9f86d081884c7d65\"\n",
+        );
+        assert_eq!(cfg.profiles.len(), 1);
+        let p = cfg.active();
+        assert_eq!(p.id, LEGACY_PROFILE_ID);
+        assert_eq!(p.server, "198.51.100.1");
+        assert_eq!(p.username, "alice");
+        assert_eq!(p.servercert, "9f86d081884c7d65");
+        assert!(p.save_password);
+        assert!(!p.split_tunnel);
+        assert_eq!(p.split_routes, default_split_routes());
+        assert!(cfg.auto_connect);
     }
 
     #[test]
-    fn config_missing_fields_defaults() {
-        let parsed: Config = toml::from_str("server = \"x\"\nusername = \"u\"\nsave_password = false\nauto_connect = false\n").unwrap();
-        assert_eq!(parsed.servercert, "");
+    fn profiles_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.active_mut().server = "198.51.100.1".into();
+        let mut work = Profile::new("Work");
+        work.id = "p2".into();
+        work.split_tunnel = true;
+        work.split_routes = vec!["10.0.0.0/8".into()];
+        cfg.profiles.push(work);
+        cfg.active = "p2".into();
+
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let top = text.split("[[profiles]]").next().unwrap();
+        assert!(!top.contains("server"), "legacy keys must not be written:\n{text}");
+        let back = parse(&text);
+        assert_eq!(back.profiles.len(), 2);
+        assert_eq!(back.active().name, "Work");
+        assert!(back.active().split_tunnel);
+        assert_eq!(back.active().split_routes, vec!["10.0.0.0/8".to_string()]);
+        assert_eq!(back.profiles[0].server, "198.51.100.1");
+    }
+
+    #[test]
+    fn invalid_active_falls_back() {
+        let mut cfg = Config::default();
+        cfg.active = "gone".into();
+        cfg.normalize();
+        assert_eq!(cfg.active, cfg.profiles[0].id);
     }
 }
