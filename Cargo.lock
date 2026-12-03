@@ -3006,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "rust-openconnect-gui"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "dirs",
  "eframe",
