@@ -28,10 +28,10 @@ pub fn run_checks() -> Vec<Check> {
     ]
 }
 
-/// Is the NOPASSWD sudoers rule for openconnect in place? Decides whether
-/// the Setup card needs to be shown at all.
+/// Are the NOPASSWD sudoers rules in place? Decides whether the Setup card
+/// needs to be shown at all.
 pub fn sudoers_ok() -> bool {
-    Command::new(vpn::SUDO)
+    vpn::stop_rule_ok() && Command::new(vpn::SUDO)
         .args(["-n", vpn::openconnect(), "--version"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -78,29 +78,11 @@ fn check_sudoers() -> Check {
         }
     }
 
-    // Probing pkill would kill a live VPN, so only check it when nothing runs.
-    // pkill exits 1 when it matched nothing; sudo's auth failure is what we look for.
-    if vpn::is_running() {
-        detail.push_str("; pkill rule skipped (VPN is running)");
+    if vpn::stop_rule_ok() {
+        detail.push_str("; stopping a single VPN works");
     } else {
-        match Command::new(vpn::SUDO)
-            .args(["-n", vpn::PKILL, "-INT", "-x", "openconnect"])
-            .output()
-        {
-            Ok(o) => {
-                let err = String::from_utf8_lossy(&o.stderr);
-                if err.contains("password is required") {
-                    ok = false;
-                    detail.push_str("; pkill rule missing — add it to the sudoers file");
-                } else {
-                    detail.push_str("; pkill rule OK");
-                }
-            }
-            Err(e) => {
-                ok = false;
-                detail.push_str(&format!("; could not probe pkill: {e}"));
-            }
-        }
+        ok = false;
+        detail.push_str("; the rule for stopping a single VPN is missing — update the sudoers file (see Setup in the app)");
     }
 
     Check { name: "sudoers rules", ok, detail }
@@ -207,6 +189,8 @@ fn check_split_tunnel() -> Check {
                 Check { name: "split tunnel", ok: false, detail: "on, but the route list is empty".into() }
             } else if !bad.is_empty() {
                 Check { name: "split tunnel", ok: false, detail: format!("invalid entries: {}", bad.join("; ")) }
+            } else if p.vpn_dns && !split::vpn_dns_supported() {
+                Check { name: "split tunnel", ok: false, detail: "using the VPN's DNS needs systemd-resolved, which isn't running".into() }
             } else {
                 Check { name: "split tunnel", ok: true, detail: format!("on — {n} {} via {s}", if n == 1 { "entry" } else { "entries" }) }
             }

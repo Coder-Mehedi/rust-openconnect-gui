@@ -114,15 +114,31 @@ install_app() {
     fi
 }
 
+# Is the rule for stopping a single VPN there? Pid 1 is never openconnect, so
+# this stops nothing. It is missing in setups made by version 0.1.7 or older.
+stop_rule_ok() {
+    mkdir -p "$(dirname "$stop_file")"
+    echo 1 > "$stop_file"
+    case "$(LC_ALL=C sudo -k -n /usr/bin/pkill -INT -F "$stop_file" -x openconnect 2>&1)" in
+        *"password is required"*|*"not allowed"*) return 1 ;;
+    esac
+}
+
 setup_sudoers() {
+    # Same path as the app's stop file (src/config.rs).
+    if [ "$os" = Darwin ]; then
+        stop_file="$HOME/Library/Logs/$APP/stop.pid"
+    else
+        stop_file="${XDG_STATE_HOME:-$HOME/.local/state}/$APP/stop.pid"
+    fi
     # -k: ignore sudo's cached password from the steps above, so this only
     # succeeds when the NOPASSWD rule itself is in place.
-    if sudo -k -n "$OPENCONNECT" --version >/dev/null 2>&1; then
+    if sudo -k -n "$OPENCONNECT" --version >/dev/null 2>&1 && stop_rule_ok; then
         say "sudo rule already in place"
         return
     fi
     user=$(id -un)
-    line="$user ALL=(root) NOPASSWD: $OPENCONNECT *, /usr/bin/pkill -INT -x openconnect"
+    line="$user ALL=(root) NOPASSWD: $OPENCONNECT *, /usr/bin/pkill -INT -F $stop_file -x openconnect, /usr/bin/pkill -INT -x openconnect"
     echo
     echo "The app starts the VPN with sudo. To do that without asking for your"
     echo "password every time, this line can be added to $SUDOERS_FILE:"

@@ -2,32 +2,57 @@
 //! certificate banner, prompt answers, diagnostics, and a live log pane —
 //! styled with the Catppuccin Mocha theme (see [`crate::theme`]).
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit};
 
 use crate::{config, preflight, secrets, split, theme, vpn};
-use vpn::{Cmd, Event, Status};
+use vpn::{Cmd, ConnectParams, Event, EventKind, Status};
 
 const MAX_LOG_LINES: usize = 4000;
+
+/// What the window shows for one connection.
+struct ConnView {
+    status: Status,
+    connected_at: Option<Instant>,
+    log: Vec<String>,
+    response_input: String,
+}
+
+impl Default for ConnView {
+    fn default() -> Self {
+        Self { status: Status::Disconnected, connected_at: None, log: Vec::new(), response_input: String::new() }
+    }
+}
+
+impl ConnView {
+    fn push(&mut self, line: String) {
+        self.log.push(line);
+        if self.log.len() > MAX_LOG_LINES {
+            let drop = self.log.len() - MAX_LOG_LINES;
+            self.log.drain(..drop);
+        }
+    }
+
+    fn uptime(&self) -> Option<String> {
+        self.connected_at.filter(|_| self.status == Status::Connected).map(|t| uptime(t.elapsed()))
+    }
+}
 
 pub struct App {
     cfg: config::Config,
     password: String,
     has_saved_password: bool,
-    status: Status,
-    connected_at: Option<Instant>,
-    log: Vec<String>,
-    response_input: String,
+    /// By connection id: a profile id, or `pid-<n>` for an openconnect
+    /// process that belongs to no profile.
+    conns: BTreeMap<String, ConnView>,
     cmd_tx: Sender<Cmd>,
     events: Receiver<Event>,
     checks: Option<Vec<preflight::Check>>,
     /// The sudoers Setup card is hidden unless the NOPASSWD rule is missing.
     needs_setup: bool,
-    /// Profile whose connection we started (pinned certs go to it even if
-    /// the selection changes later).
-    connecting_id: Option<String>,
     /// Text box for adding a split-tunnel entry.
     new_route: String,
 }
@@ -45,22 +70,25 @@ impl App {
             cfg,
             password: String::new(),
             has_saved_password: false,
-            status: Status::Disconnected,
-            connected_at: None,
-            log: Vec::new(),
-            response_input: String::new(),
+            conns: BTreeMap::new(),
             cmd_tx,
             events,
             checks: None,
             needs_setup: !preflight::sudoers_ok(),
-            connecting_id: None,
             new_route: String::new(),
         };
         app.load_password();
 
         // Zero-touch launch when everything needed is already saved.
-        if app.cfg.auto_connect && app.cfg.active().save_password && app.cfg.active().is_ready() {
-            app.connect();
+        let auto: Vec<String> = app
+            .cfg
+            .profiles
+            .iter()
+            .filter(|p| p.auto_connect && p.save_password && p.is_ready())
+            .map(|p| p.id.clone())
+            .collect();
+        for id in auto {
+            app.connect(&id);
         }
         app
     }
@@ -96,7 +124,10 @@ impl App {
         while self.cfg.profiles.iter().any(|p| p.name == format!("Profile {n}")) {
             n += 1;
         }
-        let p = config::Profile::new(&format!("Profile {n}"));
+        let mut p = config::Profile::new(&format!("Profile {n}"));
+        // Two connected profiles can't route the same host, so don't suggest
+        // one that is already taken.
+        p.split_routes.retain(|r| !self.cfg.profiles.iter().any(|o| o.split_routes.contains(r)));
         let id = p.id.clone();
         self.cfg.profiles.push(p);
         self.select_profile(id);
@@ -113,6 +144,7 @@ impl App {
         let label = self.cfg.active().label();
         let idx = self.cfg.active_index();
         self.cfg.profiles.remove(idx);
+        self.conns.remove(&id);
         let next = self.cfg.profiles[idx.min(self.cfg.profiles.len() - 1)].id.clone();
         // Force the switch even though `active` still names the deleted id.
         self.cfg.active = String::new();
@@ -120,24 +152,33 @@ impl App {
         self.push_note(&format!("profile \"{label}\" deleted"));
     }
 
-    fn connect(&mut self) {
-        let profile = self.cfg.active().clone();
-        let mut password = self.password.clone();
-        if password.is_empty() {
-            match secrets::load(&profile.id) {
-                Ok(Some(p)) => password = p,
+    fn status(&self, id: &str) -> Status {
+        self.conns.get(id).map_or(Status::Disconnected, |c| c.status)
+    }
+
+    fn connect(&mut self, id: &str) {
+        let Some(profile) = self.cfg.profile(id).cloned() else { return };
+        let selected = id == self.cfg.active;
+        let typed = if selected { self.password.clone() } else { String::new() };
+        let password = if !typed.is_empty() {
+            typed.clone()
+        } else {
+            match secrets::load(id) {
+                Ok(Some(p)) => p,
                 Ok(None) => {
+                    // Show the form where the password can be typed.
+                    self.select_profile(id.to_string());
                     self.push_note("no password available — type one first");
                     return;
                 }
                 Err(e) => {
-                    self.push_note(&format!("keyring: {e}"));
+                    self.note_for(id, &format!("keyring: {e}"));
                     return;
                 }
             }
-        }
-        if profile.save_password && !self.password.is_empty() {
-            match secrets::store(&profile.id, &self.password) {
+        };
+        if profile.save_password && !typed.is_empty() {
+            match secrets::store(id, &typed) {
                 Ok(()) => {
                     self.has_saved_password = true;
                     self.push_note("password saved to keyring");
@@ -146,17 +187,18 @@ impl App {
             }
         }
         if let Err(e) = config::save(&self.cfg) {
-            self.push_note(&format!("could not save settings: {e}"));
+            self.note_for(id, &format!("could not save settings: {e}"));
         }
-        let params = vpn::ConnectParams {
-            server: profile.server.clone(),
-            username: profile.username.clone(),
-            servercert: profile.servercert.clone(),
-            password: Some(password),
-            split_routes: profile.split_tunnel.then(|| profile.split_routes.clone()),
-        };
-        self.connecting_id = Some(profile.id.clone());
-        let _ = self.cmd_tx.send(Cmd::Connect(params));
+        let _ = self.cmd_tx.send(Cmd::Connect(ConnectParams {
+            profile_id: profile.id.clone(),
+            label: profile.label(),
+            server: profile.server,
+            username: profile.username,
+            servercert: profile.servercert,
+            password,
+            split_routes: profile.split_tunnel.then_some(profile.split_routes),
+            vpn_dns: profile.vpn_dns,
+        }));
     }
 
     fn forget(&mut self) {
@@ -171,25 +213,68 @@ impl App {
         self.push_note("saved password removed");
     }
 
+    /// Note in the selected profile's log.
     fn push_note(&mut self, s: &str) {
-        self.log.push(format!("◈ {s}"));
-        self.truncate_log();
+        let id = self.cfg.active.clone();
+        self.note_for(&id, s);
     }
 
-    fn truncate_log(&mut self) {
-        if self.log.len() > MAX_LOG_LINES {
-            let drop = self.log.len() - MAX_LOG_LINES;
-            self.log.drain(..drop);
-        }
+    fn note_for(&mut self, id: &str, s: &str) {
+        self.conns.entry(id.to_string()).or_default().push(format!("◈ {s}"));
     }
 
-    fn status_appearance(&self) -> (&'static str, egui::Color32) {
-        match self.status {
-            Status::Connected => ("Connected", theme::GREEN),
-            Status::Connecting => ("Connecting…", theme::YELLOW),
-            Status::Disconnecting => ("Disconnecting…", theme::OVERLAY1),
-            Status::Disconnected => ("Not connected", theme::OVERLAY1),
+    fn handle_event(&mut self, Event { id, kind }: Event) {
+        match kind {
+            EventKind::Status(s) => {
+                let c = self.conns.entry(id.clone()).or_default();
+                match s {
+                    Status::Connected => c.connected_at = Some(Instant::now()),
+                    Status::Disconnected => {
+                        c.connected_at = None;
+                        c.response_input.clear();
+                    }
+                    _ => {}
+                }
+                c.status = s;
+                // Processes outside our profiles leave the list when they end.
+                if s == Status::Disconnected && self.cfg.profile(&id).is_none() {
+                    self.conns.remove(&id);
+                }
+            }
+            EventKind::Log(line) => self.conns.entry(id).or_default().push(line),
+            EventKind::CertPinned(fp) => {
+                let changed = match self.cfg.profile_mut(&id) {
+                    Some(p) if p.servercert != fp => {
+                        p.servercert = fp;
+                        true
+                    }
+                    _ => false,
+                };
+                if changed {
+                    match config::save(&self.cfg) {
+                        Ok(()) => self.note_for(&id, "server certificate pinned — future connections won't ask"),
+                        Err(e) => self.note_for(&id, &format!("could not save pinned certificate: {e}")),
+                    }
+                }
+            }
+            EventKind::Note(n) => {
+                if n.contains("sudoers rule") {
+                    self.needs_setup = true;
+                }
+                // Problems with a process that has no log of its own.
+                let id = if self.cfg.profile(&id).is_some() { id } else { self.cfg.active.clone() };
+                self.note_for(&id, &n);
+            }
         }
+    }
+}
+
+fn status_appearance(status: Status) -> (&'static str, egui::Color32) {
+    match status {
+        Status::Connected => ("Connected", theme::GREEN),
+        Status::Connecting => ("Connecting…", theme::YELLOW),
+        Status::Disconnecting => ("Disconnecting…", theme::OVERLAY1),
+        Status::Disconnected => ("Not connected", theme::OVERLAY1),
     }
 }
 
@@ -200,54 +285,19 @@ impl eframe::App for App {
         let mut any = false;
         while let Ok(ev) = self.events.try_recv() {
             any = true;
-            match ev {
-                Event::Status(s) => {
-                    match s {
-                        Status::Connected => self.connected_at = Some(Instant::now()),
-                        Status::Disconnected => self.connected_at = None,
-                        _ => {}
-                    }
-                    self.status = s;
-                }
-                Event::Log(line) => {
-                    self.log.push(line);
-                    self.truncate_log();
-                }
-                Event::CertPinned(fp) => {
-                    let id = self.connecting_id.clone().unwrap_or_else(|| self.cfg.active.clone());
-                    let changed = match self.cfg.profile_mut(&id) {
-                        Some(p) if p.servercert != fp => {
-                            p.servercert = fp;
-                            true
-                        }
-                        _ => false,
-                    };
-                    if changed {
-                        match config::save(&self.cfg) {
-                            Ok(()) => self.push_note("server certificate pinned — future connections won't ask"),
-                            Err(e) => self.push_note(&format!("could not save pinned certificate: {e}")),
-                        }
-                    }
-                }
-                Event::Note(n) => {
-                    if n.contains("sudoers rule") {
-                        self.needs_setup = true;
-                    }
-                    self.push_note(&n);
-                }
-            }
+            self.handle_event(ev);
         }
         if any {
             ctx.request_repaint();
         }
         // Tick the uptime display while connected.
-        if self.status == Status::Connected {
+        if self.conns.values().any(|c| c.status == Status::Connected) {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let running = matches!(self.status, Status::Connecting | Status::Connected | Status::Disconnecting);
+        let running = self.status(&self.cfg.active) != Status::Disconnected;
         let profile_ready = self.cfg.active().is_ready();
 
         ScrollArea::vertical()
@@ -266,6 +316,7 @@ impl eframe::App for App {
                         self.header(ui);
                         ui.add_space(12.0);
 
+                        self.connections_card(ui);
                         self.status_card(ui, running);
                         ui.add_space(12.0);
 
@@ -292,7 +343,14 @@ impl eframe::App for App {
 
 impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
-        let (label, color) = self.status_appearance();
+        // Several profiles: count them; the selected one has its own card.
+        let connected = self.conns.values().filter(|c| c.status == Status::Connected).count();
+        let (label, color) = if self.cfg.profiles.len() > 1 && connected > 0 {
+            (format!("{connected} connected"), theme::GREEN)
+        } else {
+            let (label, color) = status_appearance(self.status(&self.cfg.active));
+            (label.to_string(), color)
+        };
         ui.horizontal(|ui| {
             ui.label(RichText::new("OpenConnect").size(19.0).strong().color(theme::TEXT));
             ui.label(RichText::new("VPN").size(19.0).color(theme::OVERLAY0));
@@ -310,19 +368,93 @@ impl App {
         });
     }
 
+    /// Every VPN with its own connect button. Hidden while there is only one.
+    fn connections_card(&mut self, ui: &mut egui::Ui) {
+        let mut rows: Vec<(String, String)> = self.cfg.profiles.iter().map(|p| (p.id.clone(), p.label())).collect();
+        for (id, c) in &self.conns {
+            if c.status != Status::Disconnected && self.cfg.profile(id).is_none() {
+                let label = match id.strip_prefix("pid-") {
+                    Some(pid) => format!("Other openconnect (pid {pid})"),
+                    None => "Deleted profile".into(),
+                };
+                rows.push((id.clone(), label));
+            }
+        }
+        if rows.len() < 2 {
+            return;
+        }
+        let mut select = None;
+        let mut connect = None;
+        let mut disconnect = None;
+        card(ui, |ui| {
+            ui.label(RichText::new("Connections").small().strong().color(theme::SUBTEXT1));
+            ui.add_space(4.0);
+            for (id, label) in &rows {
+                let status = self.status(id);
+                let (text, color) = status_appearance(status);
+                let detail = self.conns.get(id).and_then(|c| c.uptime()).unwrap_or_else(|| text.into());
+                let profile = self.cfg.profile(id);
+                ui.horizontal(|ui| {
+                    // As tall as the buttons, so the dot is centred on them.
+                    status_dot(ui, color, 30.0);
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        match status {
+                            Status::Disconnected => {
+                                let ready = profile.is_some_and(|p| p.is_ready());
+                                ui.add_enabled_ui(ready, |ui| {
+                                    if small_button(ui, "Connect") {
+                                        connect = Some(id.clone());
+                                    }
+                                });
+                            }
+                            Status::Connecting | Status::Connected => {
+                                if small_button(ui, "Disconnect") {
+                                    disconnect = Some(id.clone());
+                                }
+                            }
+                            Status::Disconnecting => {}
+                        }
+                        ui.label(RichText::new(detail).small().color(theme::OVERLAY1));
+                        ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
+                            let name = RichText::new(label).color(theme::TEXT);
+                            if profile.is_some() {
+                                let row = egui::Button::selectable(*id == self.cfg.active, name).truncate();
+                                if ui.add(row).clicked() {
+                                    select = Some(id.clone());
+                                }
+                            } else {
+                                ui.add(egui::Label::new(name).truncate());
+                            }
+                        });
+                    });
+                });
+            }
+        });
+        ui.add_space(12.0);
+        if let Some(id) = select {
+            self.select_profile(id);
+        }
+        if let Some(id) = connect {
+            self.connect(&id);
+        }
+        if let Some(id) = disconnect {
+            let _ = self.cmd_tx.send(Cmd::Disconnect(id));
+        }
+    }
+
     fn status_card(&mut self, ui: &mut egui::Ui, running: bool) {
-        let (title, color) = self.status_appearance();
+        let id = self.cfg.active.clone();
+        let status = self.status(&id);
+        let (title, color) = status_appearance(status);
 
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                status_dot(ui, color);
+                status_dot(ui, color, 12.0);
                 ui.label(RichText::new(title).size(16.0).strong().color(color));
-                if self.status == Status::Connected {
-                    if let Some(t) = self.connected_at {
-                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(uptime(t.elapsed())).small().color(theme::OVERLAY1));
-                        });
-                    }
+                if let Some(up) = self.conns.get(&id).and_then(|c| c.uptime()) {
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(up).small().color(theme::OVERLAY1));
+                    });
                 }
             });
 
@@ -331,6 +463,8 @@ impl App {
                 let routes = if p.split_tunnel {
                     let n = p.split_routes.iter().filter(|e| !e.trim().is_empty()).count();
                     format!("split tunnel — {n} {} via VPN", if n == 1 { "entry" } else { "entries" })
+                } else if self.cfg.profiles.len() > 1 {
+                    "all traffic via VPN, except other profiles' split tunnels".into()
                 } else {
                     "all traffic via VPN".into()
                 };
@@ -344,7 +478,7 @@ impl App {
 
             ui.add_space(12.0);
 
-            let (label, fill, enabled, is_connect) = match self.status {
+            let (label, fill, enabled, is_connect) = match status {
                 Status::Disconnected => ("Connect", theme::GREEN.gamma_multiply(0.80), true, true),
                 Status::Connecting | Status::Connected => ("Disconnect", theme::RED.gamma_multiply(0.85), true, false),
                 Status::Disconnecting => ("Disconnecting…", theme::SURFACE1, false, false),
@@ -355,9 +489,9 @@ impl App {
             let resp = ui.add_sized([ui.available_width(), 38.0], button);
             if enabled && resp.clicked() {
                 if is_connect {
-                    self.connect();
+                    self.connect(&id);
                 } else {
-                    let _ = self.cmd_tx.send(Cmd::Disconnect);
+                    let _ = self.cmd_tx.send(Cmd::Disconnect(id.clone()));
                 }
             }
 
@@ -374,20 +508,19 @@ impl App {
             // Extra prompt answer (2FA etc.) while the connection is up.
             if running {
                 ui.add_space(8.0);
+                let input = &mut self.conns.entry(id.clone()).or_default().response_input;
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Answer").small().color(theme::OVERLAY1));
-                    let te = TextEdit::singleline(&mut self.response_input)
+                    let te = TextEdit::singleline(input)
                         .hint_text("for extra prompts (e.g. 2FA)")
                         .desired_width(ui.available_width() - 70.0);
                     let resp = ui.add(te);
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (enter || small_button(ui, "Send"))
-                        && !self.response_input.trim().is_empty()
+                        && !input.trim().is_empty()
                     {
-                        let _ = self
-                            .cmd_tx
-                            .send(Cmd::Respond(self.response_input.trim().to_string()));
-                        self.response_input.clear();
+                        let _ = self.cmd_tx.send(Cmd::Respond(id.clone(), input.trim().to_string()));
+                        input.clear();
                     }
                 });
             }
@@ -428,14 +561,14 @@ impl App {
 
                         ui.add_space(4.0);
                         checkbox(ui, &mut self.cfg.active_mut().save_password, "Save password in keyring");
-                        checkbox(ui, &mut self.cfg.auto_connect, "Connect this profile automatically at launch");
+                        checkbox(ui, &mut self.cfg.active_mut().auto_connect, "Connect this profile automatically at launch");
 
                         ui.add_space(8.0);
                         self.split_tunnel_section(ui);
                     });
                     if running {
                         ui.label(
-                            RichText::new("Disconnect to edit or switch profiles")
+                            RichText::new("Disconnect to edit this profile")
                                 .small()
                                 .italics()
                                 .color(theme::OVERLAY1),
@@ -449,24 +582,22 @@ impl App {
         let mut selected: Option<String> = None;
         let mut add = false;
         let mut delete = false;
-        ui.add_enabled_ui(!running, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_sized([78.0, 19.0], egui::Label::new(RichText::new("Profile").small().color(theme::OVERLAY1)));
-                egui::ComboBox::from_id_salt("profile-picker")
-                    .selected_text(self.cfg.active().label())
-                    .width(ui.available_width() - 150.0)
-                    .show_ui(ui, |ui| {
-                        for p in &self.cfg.profiles {
-                            if ui.selectable_label(p.id == self.cfg.active, p.label()).clicked() {
-                                selected = Some(p.id.clone());
-                            }
+        ui.horizontal(|ui| {
+            ui.add_sized([78.0, 19.0], egui::Label::new(RichText::new("Profile").small().color(theme::OVERLAY1)));
+            egui::ComboBox::from_id_salt("profile-picker")
+                .selected_text(self.cfg.active().label())
+                .width(ui.available_width() - 150.0)
+                .show_ui(ui, |ui| {
+                    for p in &self.cfg.profiles {
+                        if ui.selectable_label(p.id == self.cfg.active, p.label()).clicked() {
+                            selected = Some(p.id.clone());
                         }
-                    });
-                add = small_button(ui, "+ New");
-                if self.cfg.profiles.len() > 1 {
-                    delete = small_button(ui, "Delete");
-                }
-            });
+                    }
+                });
+            add = small_button(ui, "+ New");
+            if self.cfg.profiles.len() > 1 {
+                delete = ui.add_enabled_ui(!running, |ui| small_button(ui, "Delete")).inner;
+            }
         });
         if let Some(id) = selected {
             self.select_profile(id);
@@ -484,7 +615,10 @@ impl App {
         checkbox(ui, &mut p.split_tunnel, "Split tunnel — only the hosts below use the VPN");
         if !p.split_tunnel {
             ui.label(
-                RichText::new("Off: all traffic goes through the VPN.")
+                RichText::new(
+                    "Off: all traffic goes through this VPN, except what other connected profiles \
+                     list in their split tunnel. Only one connected profile can have this off.",
+                )
                     .small()
                     .color(theme::OVERLAY1),
             );
@@ -492,8 +626,9 @@ impl App {
         }
         ui.label(
             RichText::new(
-                "IPs, networks (10.0.0.0/8), hostnames or URLs. Hostnames are resolved when you \
-                 connect; your DNS is left unchanged.",
+                "IPs, networks (10.0.0.0/8), hostnames or URLs. Several split-tunnel profiles can be \
+                 connected at once. Hostnames are looked up when you connect; ones your normal DNS \
+                 doesn't know are looked up with this VPN's DNS.",
             )
             .small()
             .color(theme::OVERLAY1),
@@ -533,6 +668,7 @@ impl App {
                 self.new_route.clear();
             }
         });
+        checkbox(ui, &mut self.cfg.active_mut().vpn_dns, "Always use this VPN's DNS for the hostnames above");
         if self.cfg.active().split_routes.is_empty() {
             ui.label(RichText::new("The list is empty — nothing would be routed.").small().color(theme::PEACH));
         }
@@ -570,7 +706,7 @@ impl App {
     fn setup_card(&mut self, ui: &mut egui::Ui) {
         let user = std::env::var("USER").unwrap_or_else(|_| "your-username".into());
         let oc = vpn::openconnect();
-        let sudoers_line = format!("{user} ALL=(root) NOPASSWD: {oc} *, {} -INT -x openconnect", vpn::PKILL);
+        let sudoers_line = vpn::sudoers_line(&user);
         // `tee` rather than `install /dev/stdin`: BSD install (macOS) rejects stdin.
         const F: &str = "/etc/sudoers.d/openconnect-gui";
         let setup_cmd = format!(
@@ -592,8 +728,10 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
-                            "The GUI runs as your user and starts openconnect through sudo. \
-                             Create this file once so no password prompt is needed:",
+                            "The GUI runs as your user and starts and stops openconnect through sudo. \
+                             Create this file once so no password prompt is needed. If you set this \
+                             up before version 0.1.8, replace it: stopping one VPN while another \
+                             stays connected needs the new line.",
                         )
                         .small()
                         .color(theme::SUBTEXT1),
@@ -618,7 +756,9 @@ impl App {
     }
 
     fn log_card(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Log").small().strong().color(theme::SUBTEXT1));
+        let title = if self.cfg.profiles.len() > 1 { format!("Log · {}", self.cfg.active().label()) } else { "Log".into() };
+        ui.label(RichText::new(title).small().strong().color(theme::SUBTEXT1));
+        let log = self.conns.get(&self.cfg.active).map(|c| c.log.as_slice()).unwrap_or_default();
         egui::Frame::NONE
             .fill(theme::CRUST)
             .stroke(Stroke::new(1.0, theme::SURFACE0))
@@ -631,7 +771,7 @@ impl App {
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        if self.log.is_empty() {
+                        if log.is_empty() {
                             ui.set_min_width(ui.available_width());
                             ui.vertical_centered(|ui| {
                                 ui.add_space(24.0);
@@ -643,7 +783,7 @@ impl App {
                                 );
                             });
                         }
-                        for line in &self.log {
+                        for line in log {
                             ui.label(RichText::new(line).monospace().size(11.5).color(log_color(line)));
                         }
                     });
@@ -700,8 +840,8 @@ fn code_block(ui: &mut egui::Ui, text: &str) {
     ui.add_space(4.0);
 }
 
-fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
+fn status_dot(ui: &mut egui::Ui, color: egui::Color32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, height), Sense::hover());
     ui.painter().circle_filled(rect.center(), 5.0, color);
 }
 

@@ -99,7 +99,8 @@ without asking for your password every time:
 
 ```sh
 OC=$(command -v openconnect)
-echo "$USER ALL=(root) NOPASSWD: $OC *, /usr/bin/pkill -INT -x openconnect" | sudo tee /etc/sudoers.d/openconnect-gui >/dev/null
+STOP=~/.local/state/rust-openconnect-gui/stop.pid   # macOS: ~/Library/Logs/rust-openconnect-gui/stop.pid
+echo "$USER ALL=(root) NOPASSWD: $OC *, /usr/bin/pkill -INT -F $STOP -x openconnect, /usr/bin/pkill -INT -x openconnect" | sudo tee /etc/sudoers.d/openconnect-gui >/dev/null
 sudo chmod 440 /etc/sudoers.d/openconnect-gui
 sudo visudo -cf /etc/sudoers.d/openconnect-gui
 ```
@@ -107,9 +108,12 @@ sudo visudo -cf /etc/sudoers.d/openconnect-gui
 The last command should print **`parsed OK`**. sudo asks for your password
 once here, and never again for the VPN.
 
-What this allows: your user can run exactly two commands as root without a
-password, `openconnect` (to connect) and `pkill -INT -x openconnect` (to
-disconnect cleanly). Everything else still asks for your password as usual.
+What this allows: your user can run `openconnect` (to connect) and `pkill` on
+openconnect processes only (to disconnect cleanly) as root without a password.
+Everything else still asks for your password as usual.
+
+**Updating from 0.1.7 or older?** Run this once more. The rule has a new part
+that stops one VPN while another stays connected.
 
 > Until this is done, the app shows a **Setup** card with the same command
 > and a copy button. The card disappears once the rule works.
@@ -135,8 +139,26 @@ If your VPN asks a second question (such as a 2FA code), type it into the
 
 Use **+ New** next to the profile picker to add another VPN. Each profile has
 its own server, username, saved password, pinned certificate and split-tunnel
-settings. Pick a profile, then click **Connect**. You can't edit or switch
-profiles while connected.
+settings. The **Connections** list shows every profile with its own
+**Connect** button; click a name to see its settings and log. You can't edit a
+profile while it's connected.
+
+### Two or more VPNs at the same time
+
+Turn on **Split tunnel** in the profiles, list what each VPN is for, and
+connect them all. For example, `https://git.company-a.com` in one profile and
+`https://wiki.company-b.com` in the other; everything else uses your normal
+connection.
+
+- One of them can have split tunnel **off**: it then carries all traffic except
+  what the other profiles list. Two of those can't be connected together.
+- If the all-traffic VPN is connected first, the others connect *through* it.
+  Connect it last if its network blocks other VPNs. Disconnecting it can make
+  the others reconnect for a moment.
+- The same address, network or VPN-DNS hostname can't be in two connected
+  profiles. A smaller network inside a bigger one is fine: the smaller one wins.
+- Routing works on IP addresses, not names. Other sites on the same address use
+  the same VPN.
 
 ### Split tunnel (only some traffic through the VPN)
 
@@ -144,6 +166,12 @@ Tick **Split tunnel** in a profile and list what should use the VPN: IP
 addresses, networks (`10.0.0.0/8`), hostnames or URLs. The list starts with
 `https://gitlab.vivasoftltd.io`. All other traffic, including DNS, uses your
 normal connection.
+
+- **Internal hostnames:** names your normal DNS doesn't know are looked up with
+  the VPN's DNS server, just those names. If a name exists in both but should
+  use the internal address, tick **Always use this VPN's DNS**. On Linux this
+  needs `systemd-resolved`. Browsers with their own "secure DNS" (DNS over
+  HTTPS) skip it; turn that off for these sites.
 
 - Hostnames are looked up when you click Connect. If a host's address changes,
   reconnect.
@@ -191,10 +219,10 @@ listed below.
 | What | Linux | macOS |
 | --- | --- | --- |
 | Settings | `~/.config/rust-openconnect-gui/config.toml` | `~/Library/Application Support/rust-openconnect-gui/config.toml` |
-| Log | `~/.local/state/rust-openconnect-gui/openconnect.log` | `~/Library/Logs/rust-openconnect-gui/openconnect.log` |
+| Log | `~/.local/state/rust-openconnect-gui/openconnect-<profile>.log` | `~/Library/Logs/rust-openconnect-gui/openconnect-<profile>.log` |
 | Password | system keyring, entry `rust-openconnect-gui` | Keychain, entry `rust-openconnect-gui` |
 
-The log starts fresh once it grows past 5 MiB.
+Each profile has its own log. It starts fresh once it grows past 5 MiB.
 
 ### Uninstall
 
@@ -222,8 +250,8 @@ App (your user) ── starts & watches ──▶ sudo -n openconnect … (root)
 ```
 
 - Connect: `sudo -n <path>/openconnect <server> --user=<you> --passwd-on-stdin`
-- Disconnect: `sudo -n pkill -INT -x openconnect`, the same as pressing
-  Ctrl-C, so openconnect logs out of the VPN server cleanly.
+- Disconnect: `sudo -n pkill -INT -F <stop.pid> -x openconnect`, where the file
+  names the one process to stop. It is the same as pressing Ctrl-C, so openconnect logs out of the VPN server cleanly.
 - Server certificate: the first time, the app accepts it and saves its
   fingerprint, the way SSH does. Later connections pass
   `--servercert=<fingerprint>`, so a different certificate is rejected.

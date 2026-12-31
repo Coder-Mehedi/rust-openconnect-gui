@@ -33,6 +33,13 @@ pub struct Profile {
     /// IPs, CIDR networks, hostnames or URLs (hostnames are resolved at connect).
     #[serde(default = "default_split_routes")]
     pub split_routes: Vec<String>,
+    /// Look up every hostname in `split_routes` with the VPN's DNS. When off,
+    /// only names the normal DNS doesn't know are.
+    #[serde(default)]
+    pub vpn_dns: bool,
+    /// Connect this profile at launch.
+    #[serde(default)]
+    pub auto_connect: bool,
 }
 
 impl Profile {
@@ -53,6 +60,8 @@ impl Profile {
             servercert: String::new(),
             split_tunnel: false,
             split_routes: default_split_routes(),
+            vpn_dns: false,
+            auto_connect: false,
         }
     }
 
@@ -77,9 +86,9 @@ pub struct Config {
     /// Id of the selected profile.
     #[serde(default)]
     pub active: String,
-    /// Connect the active profile at launch.
-    #[serde(default)]
-    pub auto_connect: bool,
+    // ≤ 0.1.7: applied to the active profile; now a per-profile setting.
+    #[serde(default, skip_serializing)]
+    auto_connect: bool,
 
     // Pre-profile (≤ 0.1.6) layout: read once for migration, never written.
     #[serde(default, skip_serializing)]
@@ -128,6 +137,9 @@ impl Config {
         if !self.profiles.iter().any(|p| p.id == self.active) {
             self.active = self.profiles[0].id.clone();
         }
+        if std::mem::take(&mut self.auto_connect) {
+            self.active_mut().auto_connect = true;
+        }
     }
 
     pub fn active_index(&self) -> usize {
@@ -141,6 +153,10 @@ impl Config {
     pub fn active_mut(&mut self) -> &mut Profile {
         let i = self.active_index();
         &mut self.profiles[i]
+    }
+
+    pub fn profile(&self, id: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.id == id)
     }
 
     pub fn profile_mut(&mut self, id: &str) -> Option<&mut Profile> {
@@ -161,8 +177,35 @@ pub fn app_state_dir() -> Option<PathBuf> {
     dirs::state_dir().map(|d| d.join(APP_NAME))
 }
 
-pub fn log_path() -> Option<PathBuf> {
-    app_state_dir().map(|d| d.join("openconnect.log"))
+/// State directory, falling back to /tmp when the system has none.
+fn state_dir() -> PathBuf {
+    app_state_dir().unwrap_or_else(|| PathBuf::from("/tmp").join(APP_NAME))
+}
+
+/// Each connection logs to its own file.
+pub fn log_path(profile_id: &str) -> PathBuf {
+    state_dir().join(format!("openconnect-{profile_id}.log"))
+}
+
+/// Log of connections started by version ≤ 0.1.7.
+pub fn legacy_log_path() -> PathBuf {
+    state_dir().join("openconnect.log")
+}
+
+/// Names the one process to stop; the sudoers rule contains this exact path.
+pub fn stop_file() -> PathBuf {
+    state_dir().join("stop.pid")
+}
+
+/// Passed to openconnect as `--pid-file`. It only writes that file with
+/// `--background`, which we don't use: this is how a running process is
+/// recognised as belonging to a profile.
+pub fn pid_marker(profile_id: &str) -> String {
+    format!("{}{profile_id}.pid", pid_marker_prefix())
+}
+
+pub fn pid_marker_prefix() -> String {
+    format!("--pid-file={}/profile-", state_dir().display())
 }
 
 fn parse(text: &str) -> Config {
@@ -206,7 +249,8 @@ mod tests {
         assert!(p.save_password);
         assert!(!p.split_tunnel);
         assert_eq!(p.split_routes, default_split_routes());
-        assert!(cfg.auto_connect);
+        assert!(p.auto_connect);
+        assert!(!cfg.auto_connect);
     }
 
     #[test]
